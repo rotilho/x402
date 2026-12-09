@@ -181,3 +181,14 @@ buyer needs that token and ADA for fees and minimum UTxO deposits.
 network, supply its matching provider URL and project ID. See the
 [Cardano mechanism guide](../../../../python/x402/mechanisms/cardano/README.md)
 for explicit ADA prices, script payments, Masumi quotes and confirmation policy.
+
+### Atto
+
+Set `ATTO_PRIVATE_KEY` to a test payer's 32-byte Ed25519 seed in hex. Fund
+and open the account using the [Atto beta faucet](https://atto.cash/faucet-beta).
+Set `ATTO_NODE_URL` and `ATTO_WORKER_URL` to your chosen node and worker.
+Use the same `ATTO_NETWORK` as the resource server and facilitator. The
+example accepts the native asset with a 0.001 ATTO spend limit. Run
+`uv run python all_networks.py` against the server's `/weather` endpoint.
+
+[Python Atto mechanism guide](../../../../python/x402/mechanisms/atto/README.md)

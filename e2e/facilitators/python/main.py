@@ -1,9 +1,10 @@
 """x402 Python Facilitator for E2E Testing.
 
 FastAPI-based facilitator service that verifies and settles payments
-on-chain for the x402 protocol.
+onchain for the x402 protocol.
 
 Supports:
+- Atto networks through a configured node
 - Cardano networks through Blockfrost with an optional address-only mnemonic
 - EVM networks (Base Sepolia) via web3.py
 - SVM networks (Solana Devnet) via solders
@@ -21,20 +22,20 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
-
-logging.basicConfig(level=logging.INFO, format="%(name)s %(levelname)s: %(message)s")
-logging.getLogger("x402.permit2").setLevel(logging.DEBUG)
-logging.getLogger("x402.signers").setLevel(logging.DEBUG)
+from typing import Annotated, Any
 
 from bazaar import BazaarCatalog
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from fastapi import Body, FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ValidationError
 from solders.keypair import Keypair
 
 from x402 import x402Facilitator
-from datetime import datetime, timezone
+from x402.mechanisms.atto import AttoNodeClient, InMemoryAttoSettlementStore, is_atto_network
+from x402.mechanisms.atto.exact import ExactAttoFacilitatorScheme
+from x402.mechanisms.atto.exact.validate import Rejected, validate_offline
 
 from x402.extensions.bazaar import DiscoveryResource, extract_discovery_info
 from x402.extensions.eip2612_gas_sponsoring import EIP2612_GAS_SPONSORING
@@ -60,6 +61,10 @@ from x402.mechanisms.tvm import (
 )
 from x402.mechanisms.tvm.exact import ExactTvmFacilitatorScheme
 
+
+logging.basicConfig(level=logging.INFO, format="%(name)s %(levelname)s: %(message)s")
+logging.getLogger("x402.permit2").setLevel(logging.DEBUG)
+logging.getLogger("x402.signers").setLevel(logging.DEBUG)
 
 def _catalog_testnet_caip2(network_id: str) -> str:
     """Read testnet.caip2 from e2e/config/mechanisms_<id>.json."""
@@ -102,8 +107,10 @@ PORT = int(os.environ.get("PORT", "4022"))
 bazaar_catalog = BazaarCatalog()
 
 # Validate that at least one chain is configured
+atto_node_url = os.getenv("ATTO_RPC_URL")
 if not any(
     [
+        atto_node_url,
         os.environ.get("FACILITATOR_EVM_PRIVATE_KEY"),
         os.environ.get("FACILITATOR_SVM_PRIVATE_KEY"),
         os.environ.get("FACILITATOR_TVM_PRIVATE_KEY"),
@@ -111,11 +118,12 @@ if not any(
     ]
 ):
     print(
-        "❌ At least one of FACILITATOR_EVM_PRIVATE_KEY, FACILITATOR_SVM_PRIVATE_KEY, FACILITATOR_TVM_PRIVATE_KEY, or BLOCKFROST_PROJECT_ID is required"
+        "❌ At least one of ATTO_RPC_URL, FACILITATOR_EVM_PRIVATE_KEY, FACILITATOR_SVM_PRIVATE_KEY, FACILITATOR_TVM_PRIVATE_KEY, or BLOCKFROST_PROJECT_ID is required"
     )
     sys.exit(1)
 
 # Network configuration — harness-injected `${ID}_NETWORK` or catalog testnet
+ATTO_NETWORK = _resolve_network_caip2("atto")
 EVM_NETWORK = _resolve_network_caip2("evm")
 SVM_NETWORK = _resolve_network_caip2("svm")
 TVM_NETWORK = _resolve_network_caip2("tvm")
@@ -308,6 +316,15 @@ facilitator = (
     .on_settle_failure(lambda ctx: print("Settle failure", ctx))
 )
 
+atto_facilitator = None
+if atto_node_url:
+    if not is_atto_network(ATTO_NETWORK):
+        raise ValueError(f"Unsupported Atto network: {ATTO_NETWORK}")
+    atto_store = InMemoryAttoSettlementStore()
+    atto_nodes = {ATTO_NETWORK: atto_node_url}
+    atto_facilitator = ExactAttoFacilitatorScheme(AttoNodeClient(atto_nodes), store=atto_store)
+    facilitator.register([ATTO_NETWORK], atto_facilitator)
+
 # Register EVM schemes (V1 and V2)
 if evm_signer is not None:
     register_exact_evm_facilitator(
@@ -366,55 +383,102 @@ if evm_signer is not None and erc20_approval_signer is not None:
     )
 
 
-# Pydantic models for request/response
-class VerifyRequest(BaseModel):
-    """Verify endpoint request body."""
-
+class PaymentRequest(BaseModel):
     paymentPayload: dict
     paymentRequirements: dict
 
 
-class SettleRequest(BaseModel):
-    """Settle endpoint request body."""
+def _atto_dispatch(body: Any) -> tuple[str | None, str | None, str] | None:
+    if not isinstance(body, dict) or not body:
+        return "invalid_x402_version", None, ""
+    requirements = body.get("paymentRequirements")
+    payload = body.get("paymentPayload")
+    req_network = requirements.get("network") if isinstance(requirements, dict) else None
+    accepted = payload.get("accepted") if isinstance(payload, dict) else None
+    accepted_network = accepted.get("network") if isinstance(accepted, dict) else None
+    if not any(
+        isinstance(net, str) and net.startswith("atto:") for net in (req_network, accepted_network)
+    ):
+        return None
+    network = req_network if isinstance(req_network, str) else ""
+    inner_version = payload.get("x402Version") if isinstance(payload, dict) else None
+    if any(
+        type(version) is not int or version != 2
+        for version in (body.get("x402Version"), inner_version)
+    ):
+        return "invalid_x402_version", None, network
+    if not isinstance(requirements, dict) or requirements.get("scheme") != "exact":
+        return "invalid_scheme", None, network
+    if atto_facilitator is None or req_network != ATTO_NETWORK:
+        return "invalid_network", None, network
+    checked = validate_offline(payload if isinstance(payload, dict) else {}, requirements)
+    if isinstance(checked, Rejected):
+        return checked.reason, checked.payer, req_network
+    return None, None, req_network
 
-    paymentPayload: dict
-    paymentRequirements: dict
+
+def _atto_error(reason: str, payer: str | None, network: str | None = None) -> dict[str, Any]:
+    response: dict[str, Any] = (
+        {"isValid": False, "invalidReason": reason}
+        if network is None
+        else {"success": False, "errorReason": reason, "transaction": "", "network": network}
+    )
+    if payer is not None:
+        response["payer"] = payer
+    return response
+
+
+def _parse_payment_request(body: Any) -> PaymentRequest:
+    try:
+        return PaymentRequest.model_validate(body)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors()) from exc
 
 
 # Initialize FastAPI app
 app = FastAPI(
     title="x402 Python Facilitator (E2E)",
-    description="Verifies and settles x402 payments on-chain for e2e testing",
+    description="Verifies and settles x402 payments onchain for e2e testing",
     version="2.0.0",
 )
 
 
 @app.post("/verify")
-async def verify(request: VerifyRequest):
+async def verify(body: Annotated[Any, Body()] = None):
     """Verify a payment against requirements.
 
     Note: Payment tracking and bazaar discovery are handled by lifecycle hooks.
 
     Args:
-        request: Payment payload and requirements to verify.
+        body: Payment payload and requirements to verify.
 
     Returns:
         VerifyResponse with isValid and payer (if valid) or invalidReason.
     """
+    dispatch = _atto_dispatch(body)
+    if dispatch is not None and dispatch[0] is not None:
+        return _atto_error(dispatch[0], dispatch[1])
+
+    request = _parse_payment_request(body)
     try:
         from x402.schemas import parse_payment_payload, parse_payment_requirements
 
         # Parse payload (auto-detects V1/V2) and requirements (based on payload version)
-        payload = parse_payment_payload(request.paymentPayload)
-        requirements = parse_payment_requirements(
-            payload.x402_version, request.paymentRequirements
-        )
+        try:
+            payload = parse_payment_payload(request.paymentPayload)
+            requirements = parse_payment_requirements(
+                payload.x402_version, request.paymentRequirements
+            )
+        except (ValidationError, ValueError):
+            if dispatch is not None:
+                return _atto_error("invalid_payload", None)
+            raise
 
         # Hooks will automatically:
         # - Track verified payment (on_after_verify)
         # - Extract and catalog discovery info (on_after_verify)
-        if requirements.network.split(":", 1)[0] in ("cardano", "cip34"):
-            # Cardano's synchronous RPC calls must not block the request loop.
+        if requirements.network.split(":", 1)[0] in ("atto", "cardano", "cip34"):
+            # Synchronous Atto/Cardano RPC calls must not block the request loop.
             response = await asyncio.to_thread(
                 lambda: asyncio.run(facilitator.verify(payload, requirements))
             )
@@ -436,31 +500,41 @@ async def verify(request: VerifyRequest):
 
 
 @app.post("/settle")
-async def settle(request: SettleRequest):
-    """Settle a payment on-chain.
+async def settle(body: Annotated[Any, Body()] = None):
+    """Settle a payment onchain.
 
     Note: Verification validation and cleanup are handled by lifecycle hooks.
 
     Args:
-        request: Payment payload and requirements to settle.
+        body: Payment payload and requirements to settle.
 
     Returns:
         SettleResponse with success, transaction, network, and payer.
     """
+    dispatch = _atto_dispatch(body)
+    if dispatch is not None and dispatch[0] is not None:
+        return _atto_error(dispatch[0], dispatch[1], dispatch[2])
+
+    request = _parse_payment_request(body)
     try:
         from x402.schemas import parse_payment_payload, parse_payment_requirements
 
         # Parse payload (auto-detects V1/V2) and requirements (based on payload version)
-        payload = parse_payment_payload(request.paymentPayload)
-        requirements = parse_payment_requirements(
-            payload.x402_version, request.paymentRequirements
-        )
+        try:
+            payload = parse_payment_payload(request.paymentPayload)
+            requirements = parse_payment_requirements(
+                payload.x402_version, request.paymentRequirements
+            )
+        except (ValidationError, ValueError):
+            if dispatch is not None:
+                return _atto_error("invalid_payload", None, dispatch[2])
+            raise
 
         # Hooks will automatically:
         # - Validate payment was verified (on_before_settle - will abort if not)
         # - Check verification timeout (on_before_settle)
         # - Clean up tracking (on_after_settle / on_settle_failure)
-        if requirements.network.split(":", 1)[0] in ("cardano", "cip34"):
+        if requirements.network.split(":", 1)[0] in ("atto", "cardano", "cip34"):
             # Keep the complete hook/settlement lifecycle together in the worker.
             response = await asyncio.to_thread(
                 lambda: asyncio.run(facilitator.settle(payload, requirements))

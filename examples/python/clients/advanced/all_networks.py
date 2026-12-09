@@ -17,6 +17,8 @@ from eth_account import Account
 from x402 import x402Client
 from x402.http import x402HTTPClient
 from x402.http.clients import x402HttpxClient
+from x402.mechanisms.atto import ATTO_CAIP_FAMILY, AttoNodeClient, LocalAttoSigner
+from x402.mechanisms.atto.exact import ExactAttoClientScheme
 from x402.mechanisms.cardano import (
     BlockfrostConfig,
     CardanoProviderConfig,
@@ -42,16 +44,17 @@ load_dotenv()
 
 
 def validate_environment() -> tuple[
-    str | None, str | None, str | None, str | None, str, str
+    str | None, str | None, str | None, str | None, str | None, str, str
 ]:
     """Validate required environment variables.
 
     Returns:
-        Tuple of (cardano_mnemonic, evm_private_key, svm_private_key, tvm_private_key, base_url, endpoint_path).
+        Payer credentials, resource server URL and endpoint path.
 
     Raises:
         SystemExit: If required environment variables are missing.
     """
+    atto_private_key = os.getenv("ATTO_PRIVATE_KEY")
     cardano_mnemonic = os.getenv("CARDANO_MNEMONIC")
     evm_private_key = os.getenv("EVM_PRIVATE_KEY")
     svm_private_key = os.getenv("SVM_PRIVATE_KEY")
@@ -61,13 +64,14 @@ def validate_environment() -> tuple[
 
     # Validate at least one signer credential is provided
     if (
-        not cardano_mnemonic
+        not atto_private_key
+        and not cardano_mnemonic
         and not evm_private_key
         and not svm_private_key
         and not tvm_private_key
     ):
         print(
-            "❌ Configure CARDANO_MNEMONIC, EVM_PRIVATE_KEY, SVM_PRIVATE_KEY, or TVM_PRIVATE_KEY"
+            "❌ Configure ATTO_PRIVATE_KEY, CARDANO_MNEMONIC, EVM_PRIVATE_KEY, SVM_PRIVATE_KEY, or TVM_PRIVATE_KEY"
         )
         print("Please copy .env-local to .env and fill in the values.")
         sys.exit(1)
@@ -81,6 +85,7 @@ def validate_environment() -> tuple[
         sys.exit(1)
 
     return (
+        atto_private_key,
         cardano_mnemonic,
         evm_private_key,
         svm_private_key,
@@ -94,6 +99,7 @@ async def main() -> None:
     """Main entry point demonstrating httpx with x402 payments."""
     # Validate environment
     (
+        atto_private_key,
         cardano_mnemonic,
         evm_private_key,
         svm_private_key,
@@ -104,6 +110,33 @@ async def main() -> None:
 
     # Create x402 client
     client = x402Client()
+
+    if atto_private_key:
+        network = os.getenv("ATTO_NETWORK", "atto:beta")
+        node_url = os.getenv("ATTO_NODE_URL")
+        if not node_url:
+            raise SystemExit("ATTO_NODE_URL is required for Atto payments")
+        signer_atto = LocalAttoSigner(atto_private_key)
+        client.register(
+            ATTO_CAIP_FAMILY,
+            ExactAttoClientScheme(
+                signer_atto,
+                AttoNodeClient({network: node_url}),
+                worker_url=os.getenv("ATTO_WORKER_URL"),
+            ),
+        )
+        client.set_spend_controls(
+            {
+                "allowed_assets": [
+                    {
+                        "network": network,
+                        "asset": "atto",
+                        "max_amount_per_payment": "1000000",
+                    }
+                ]
+            }
+        )
+        print(f"Initialized Atto account: {signer_atto.address}")
 
     if cardano_mnemonic:
         network = os.getenv("CARDANO_NETWORK", "cardano:preprod")
@@ -170,7 +203,7 @@ async def main() -> None:
 
     # Make request using async context manager
     async with x402HttpxClient(
-        client, timeout=120.0 if cardano_mnemonic else 30.0
+        client, timeout=120.0 if cardano_mnemonic or atto_private_key else 30.0
     ) as http:
         response = await http.get(url)
         await response.aread()

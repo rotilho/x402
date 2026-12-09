@@ -381,3 +381,12 @@ buyer needs that token and ADA for fees and minimum UTxO deposits.
 network, supply its matching provider URL and project ID. See the
 [Cardano mechanism guide](../../../../python/x402/mechanisms/cardano/README.md)
 for explicit ADA prices, script payments, Masumi quotes and confirmation policy.
+
+### Atto
+
+Set `ATTO_ADDRESS` to the canonical recipient address and `ATTO_NETWORK`
+to the network served by your facilitator (default `atto:beta`). Point
+`FACILITATOR_URL` at that facilitator and run `uv run python all_networks.py`.
+The `/weather` endpoint offers a native Atto payment of 0.001 ATTO.
+
+[Python Atto mechanism guide](../../../../python/x402/mechanisms/atto/README.md)

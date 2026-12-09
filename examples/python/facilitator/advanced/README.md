@@ -99,3 +99,12 @@ Cardano verification and settlement run in worker threads to keep the HTTP event
 loop responsive. The example's hooks execute in the same worker event loop as
 the payment operation. If a hook uses an async client, create that client within
 the worker lifecycle; do not share a client bound to the HTTP event loop.
+
+### Atto
+
+Set `ATTO_NODE_URL` to a trusted node and `ATTO_NETWORK` to its network
+(default `atto:beta`), then run `uv run python all_networks.py`.
+The example uses a process-local settlement store. Production facilitators
+must provide a shared durable store.
+
+[Python Atto mechanism guide](../../../../python/x402/mechanisms/atto/README.md)

@@ -63,6 +63,7 @@ def create_e2e_client(
             ``[0]`` keeps the client on version 0 even when the facilitator
             advertises version 1.
     """
+    atto_private_key = None if svm_only else os.getenv("CLIENT_ATTO_PRIVATE_KEY")
     cardano_mnemonic = None if svm_only else os.getenv("CLIENT_CARDANO_MNEMONIC")
     evm_private_key = None if svm_only else os.getenv("CLIENT_EVM_PRIVATE_KEY")
     svm_private_key = os.getenv("CLIENT_SVM_PRIVATE_KEY")
@@ -84,12 +85,12 @@ def create_e2e_client(
         print(json.dumps({"success": False, "error": "Missing required environment variables"}))
         raise SystemExit(1)
 
-    if not evm_private_key and not svm_private_key and not tvm_private_key and not cardano_mnemonic:
+    if not any((atto_private_key, cardano_mnemonic, evm_private_key, svm_private_key, tvm_private_key)):
         print(
             json.dumps(
                 {
                     "success": False,
-                    "error": "At least one of CLIENT_EVM_PRIVATE_KEY, CLIENT_SVM_PRIVATE_KEY, CLIENT_TVM_PRIVATE_KEY, or CLIENT_CARDANO_MNEMONIC must be set",
+                    "error": "At least one of CLIENT_ATTO_PRIVATE_KEY, CLIENT_EVM_PRIVATE_KEY, CLIENT_SVM_PRIVATE_KEY, CLIENT_TVM_PRIVATE_KEY, or CLIENT_CARDANO_MNEMONIC must be set",
                 }
             )
         )
@@ -97,6 +98,19 @@ def create_e2e_client(
 
     client: x402Client | x402ClientSync = x402ClientSync() if sync else x402Client()
     batch_scheme: Optional[BatchSettlementClientScheme] = None
+
+    if atto_private_key:
+        from x402.mechanisms.atto import ATTO_CAIP_FAMILY, AttoNodeClient, LocalAttoSigner
+        from x402.mechanisms.atto.exact import ExactAttoClientScheme
+
+        network = resolve_network_caip2("atto")
+        nodes = {network: os.environ["ATTO_RPC_URL"]}
+        signer_atto = LocalAttoSigner(atto_private_key)
+        worker_url = os.getenv("ATTO_WORKER_URL")
+        client.register(
+            ATTO_CAIP_FAMILY,
+            ExactAttoClientScheme(signer_atto, AttoNodeClient(nodes), worker_url=worker_url),
+        )
 
     if evm_private_key:
         evm_pattern = network_caip2_pattern("evm")

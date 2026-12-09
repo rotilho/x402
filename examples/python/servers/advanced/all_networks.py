@@ -17,28 +17,32 @@ from pydantic import BaseModel
 from x402.http import FacilitatorConfig, HTTPFacilitatorClient, PaymentOption
 from x402.http.middleware.fastapi import PaymentMiddlewareASGI
 from x402.http.types import RouteConfig
+from x402.mechanisms.atto import ATTO_CAIP_FAMILY
+from x402.mechanisms.atto.exact import ExactAttoServerScheme
 from x402.mechanisms.cardano.exact import ExactCardanoServerScheme
 from x402.mechanisms.evm.exact import ExactEvmServerScheme
 from x402.mechanisms.svm.exact import ExactSvmServerScheme
 from x402.mechanisms.tvm import TVM_TESTNET
 from x402.mechanisms.tvm.exact import ExactTvmServerScheme
-from x402.schemas import Network
+from x402.schemas import AssetAmount, Network
 from x402.server import x402ResourceServer
 
 load_dotenv()
 
 # Configuration - optional per network
+ATTO_ADDRESS = os.getenv("ATTO_ADDRESS")
 CARDANO_ADDRESS = os.getenv("CARDANO_ADDRESS")
 EVM_ADDRESS = os.getenv("EVM_ADDRESS")
 SVM_ADDRESS = os.getenv("SVM_ADDRESS")
 TVM_ADDRESS = os.getenv("TVM_ADDRESS")
 
 # Validate at least one address is provided
-if not CARDANO_ADDRESS and not EVM_ADDRESS and not SVM_ADDRESS and not TVM_ADDRESS:
-    print("❌ Configure CARDANO_ADDRESS, EVM_ADDRESS, SVM_ADDRESS, or TVM_ADDRESS")
+if not any((ATTO_ADDRESS, CARDANO_ADDRESS, EVM_ADDRESS, SVM_ADDRESS, TVM_ADDRESS)):
+    print("❌ Configure ATTO_ADDRESS, CARDANO_ADDRESS, EVM_ADDRESS, SVM_ADDRESS, or TVM_ADDRESS")
     sys.exit(1)
 
 # Network configuration
+ATTO_NETWORK: Network = os.getenv("ATTO_NETWORK", "atto:beta")
 CARDANO_NETWORK: Network = os.getenv("CARDANO_NETWORK", "cardano:preprod")
 EVM_NETWORK: Network = "eip155:84532"  # Base Sepolia
 SVM_NETWORK: Network = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"  # Solana Devnet
@@ -59,13 +63,22 @@ class WeatherResponse(BaseModel):
 # App
 app = FastAPI(
     title="All Networks Server",
-    description="x402 server supporting Cardano, EVM, SVM, and TVM networks",
+    description="x402 server supporting Atto, Cardano, EVM, SVM, and TVM networks",
     version="2.0.0",
 )
 
 
 # Build accepts array dynamically based on configured addresses
 accepts: list[PaymentOption] = []
+if ATTO_ADDRESS:
+    accepts.append(
+        PaymentOption(
+            scheme="exact",
+            pay_to=ATTO_ADDRESS,
+            price=AssetAmount(amount="1000000", asset="atto"),
+            network=ATTO_NETWORK,
+        )
+    )
 if CARDANO_ADDRESS:
     accepts.append(
         PaymentOption(
@@ -105,6 +118,8 @@ facilitator = HTTPFacilitatorClient(FacilitatorConfig(url=FACILITATOR_URL))
 server = x402ResourceServer(facilitator)
 
 # Register schemes dynamically based on configured addresses
+if ATTO_ADDRESS:
+    server.register(ATTO_CAIP_FAMILY, ExactAttoServerScheme())
 if CARDANO_ADDRESS:
     server.register(CARDANO_NETWORK, ExactCardanoServerScheme())
 if EVM_ADDRESS:
@@ -140,6 +155,8 @@ if __name__ == "__main__":
 
     port = int(os.getenv("PORT", "4021"))
     print(f"🚀 All Networks Server listening on http://localhost:{port}")
+    if ATTO_ADDRESS:
+        print(f"   Atto: {ATTO_ADDRESS} on {ATTO_NETWORK}")
     if CARDANO_ADDRESS:
         print(f"   Cardano: {CARDANO_ADDRESS} on {CARDANO_NETWORK}")
     if EVM_ADDRESS:

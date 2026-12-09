@@ -81,6 +81,11 @@ def configure_resource_server(server: Any, cfg: ServerConfig) -> None:
     from x402.mechanisms.tvm.exact import ExactTvmServerScheme
     from x402.extensions.bazaar import bazaar_resource_server_extension
 
+    if cfg.payee("atto"):
+        from x402.mechanisms.atto.exact import ExactAttoServerScheme
+
+        server.register(network_caip2_pattern("atto"), ExactAttoServerScheme())
+
     if cfg.payee("evm"):
         evm_pattern = network_caip2_pattern("evm")
         register_exact_evm_server(server, evm_pattern)
