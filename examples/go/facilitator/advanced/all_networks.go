@@ -12,6 +12,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/make-software/casper-go-sdk/v2/types/keypair"
 	x402 "github.com/x402-foundation/x402/go/v2"
+	"github.com/x402-foundation/x402/go/v2/mechanisms/atto"
+	attoFacilitator "github.com/x402-foundation/x402/go/v2/mechanisms/atto/exact/facilitator"
 	casperFacilitator "github.com/x402-foundation/x402/go/v2/mechanisms/casper/exact/facilitator"
 	evm "github.com/x402-foundation/x402/go/v2/mechanisms/evm/exact/facilitator"
 	uptoevm "github.com/x402-foundation/x402/go/v2/mechanisms/evm/upto/facilitator"
@@ -33,7 +35,109 @@ const (
 	defaultPort = "4022"
 )
 
-func runAllNetworksExample(evmPrivateKey, svmPrivateKey, casperPrivateKey string) error {
+type facilitatorRunner interface {
+	Verify(ctx context.Context, payloadBytes, requirementsBytes []byte) (*x402.VerifyResponse, error)
+	Settle(ctx context.Context, payloadBytes, requirementsBytes []byte) (*x402.SettleResponse, error)
+}
+
+func newAllNetworksRouter(facilitator facilitatorRunner, attoNetworks []string) *gin.Engine {
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.Use(gin.Recovery())
+
+	// Health endpoint
+	r.GET("/health", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+
+	// Verify endpoint
+	r.POST("/verify", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+		defer cancel()
+
+		var reqBody *attoFacilitator.Request
+		body, err := c.GetRawData()
+		if err != nil || json.Unmarshal(body, &reqBody) != nil || reqBody == nil ||
+			(reqBody.X402Version != 1 && reqBody.X402Version != 2) {
+			c.JSON(http.StatusOK, x402.VerifyResponse{InvalidReason: "invalid_x402_version"})
+			return
+		}
+		payloadBytes, reqBytes := []byte(reqBody.PaymentPayload), []byte(reqBody.PaymentRequirements)
+		if reqBody.TargetsAtto() {
+			var reason, payer string
+			payloadBytes, reqBytes, reason, payer = attoFacilitator.ValidateRequest(reqBody, attoNetworks...)
+			if reason != "" {
+				c.JSON(http.StatusOK, x402.VerifyResponse{InvalidReason: reason, Payer: payer})
+				return
+			}
+		}
+
+		result, err := facilitator.Verify(ctx, payloadBytes, reqBytes)
+		if err != nil {
+			var verifyErr *x402.VerifyError
+			if errors.As(err, &verifyErr) {
+				c.JSON(http.StatusOK, x402.VerifyResponse{
+					IsValid:        false,
+					InvalidReason:  verifyErr.InvalidReason,
+					InvalidMessage: verifyErr.InvalidMessage,
+					Payer:          verifyErr.Payer,
+				})
+				return
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+
+		c.JSON(http.StatusOK, result)
+	})
+
+	// Settle endpoint
+	r.POST("/settle", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
+		defer cancel()
+
+		var reqBody *attoFacilitator.Request
+		body, err := c.GetRawData()
+		if err != nil || json.Unmarshal(body, &reqBody) != nil || reqBody == nil ||
+			(reqBody.X402Version != 1 && reqBody.X402Version != 2) {
+			c.JSON(http.StatusOK, x402.SettleResponse{ErrorReason: "invalid_x402_version", Network: x402.Network(reqBody.Network())})
+			return
+		}
+		payloadBytes, reqBytes := []byte(reqBody.PaymentPayload), []byte(reqBody.PaymentRequirements)
+		if reqBody.TargetsAtto() {
+			var reason, payer string
+			payloadBytes, reqBytes, reason, payer = attoFacilitator.ValidateRequest(reqBody, attoNetworks...)
+			if reason != "" {
+				c.JSON(http.StatusOK, x402.SettleResponse{
+					ErrorReason: reason,
+					Network:     x402.Network(reqBody.Network()),
+					Payer:       payer,
+				})
+				return
+			}
+		}
+
+		result, err := facilitator.Settle(ctx, payloadBytes, reqBytes)
+		if err != nil {
+			var settleErr *x402.SettleError
+			if errors.As(err, &settleErr) {
+				c.JSON(http.StatusOK, x402.SettleResponse{
+					ErrorReason: settleErr.ErrorReason, ErrorMessage: settleErr.ErrorMessage,
+					Transaction: settleErr.Transaction, Network: settleErr.Network, Payer: settleErr.Payer,
+				})
+				return
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+
+		c.JSON(http.StatusOK, result)
+	})
+
+	return r
+}
+
+func runAllNetworksExample(evmPrivateKey, svmPrivateKey, casperPrivateKey, attoNodeURL string) error {
 	// Network configuration
 	evmNetwork := x402.Network("eip155:84532")                            // Base Sepolia
 	svmNetwork := x402.Network("solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1") // Solana Devnet
@@ -78,6 +182,32 @@ func runAllNetworksExample(evmPrivateKey, svmPrivateKey, casperPrivateKey string
 	// Create facilitator
 	facilitator := x402.Newx402Facilitator()
 
+	var attoNetworks []string
+	if attoNodeURL != "" {
+		network := os.Getenv("ATTO_NETWORK")
+		if network == "" {
+			network = atto.NetworkBeta
+		}
+		node, err := atto.NewNodeClient(atto.NodeOptions{URLs: map[string]string{network: attoNodeURL}})
+		if err != nil {
+			return err
+		}
+		store, err := atto.NewInMemoryAttoSettlementStore(4096)
+		if err != nil {
+			return err
+		}
+		attoScheme, err := attoFacilitator.NewExactAttoScheme(attoFacilitator.Options{
+			Node:     node,
+			Store:    store,
+			Networks: []string{network},
+		})
+		if err != nil {
+			return err
+		}
+		attoNetworks = []string{network}
+		facilitator.Register([]x402.Network{x402.Network(network)}, attoScheme)
+	}
+
 	// Register EVM scheme if signer is available (only explicitly specified networks)
 	if evmSigner != nil {
 		evmConfig := &evm.ExactEvmSchemeConfig{
@@ -111,77 +241,12 @@ func runAllNetworksExample(evmPrivateKey, svmPrivateKey, casperPrivateKey string
 	})
 
 	// Setup Gin router
-	gin.SetMode(gin.ReleaseMode)
-	r := gin.New()
-	r.Use(gin.Recovery())
+	r := newAllNetworksRouter(facilitator, attoNetworks)
 
 	// Supported endpoint
 	r.GET("/supported", func(c *gin.Context) {
 		supported := facilitator.GetSupported()
 		c.JSON(http.StatusOK, supported)
-	})
-
-	// Health endpoint
-	r.GET("/health", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
-	})
-
-	// Verify endpoint
-	r.POST("/verify", func(c *gin.Context) {
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
-		defer cancel()
-
-		var reqBody struct {
-			PaymentPayload      json.RawMessage `json:"paymentPayload"`
-			PaymentRequirements json.RawMessage `json:"paymentRequirements"`
-		}
-
-		if err := c.BindJSON(&reqBody); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
-			return
-		}
-
-		result, err := facilitator.Verify(ctx, reqBody.PaymentPayload, reqBody.PaymentRequirements)
-		if err != nil {
-			var verifyErr *x402.VerifyError
-			if errors.As(err, &verifyErr) {
-				c.JSON(http.StatusOK, x402.VerifyResponse{
-					IsValid:        false,
-					InvalidReason:  verifyErr.InvalidReason,
-					InvalidMessage: verifyErr.InvalidMessage,
-					Payer:          verifyErr.Payer,
-				})
-				return
-			}
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
-
-		c.JSON(http.StatusOK, result)
-	})
-
-	// Settle endpoint
-	r.POST("/settle", func(c *gin.Context) {
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
-		defer cancel()
-
-		var reqBody struct {
-			PaymentPayload      json.RawMessage `json:"paymentPayload"`
-			PaymentRequirements json.RawMessage `json:"paymentRequirements"`
-		}
-
-		if err := c.BindJSON(&reqBody); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
-			return
-		}
-
-		result, err := facilitator.Settle(ctx, reqBody.PaymentPayload, reqBody.PaymentRequirements)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
-
-		c.JSON(http.StatusOK, result)
 	})
 
 	// Print startup info

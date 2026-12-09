@@ -330,3 +330,7 @@ The `PAYMENT-RESPONSE` header contains base64-encoded JSON with the settlement d
   }
 }
 ```
+
+### Atto exact payments
+
+Set `ATTO_PAYEE_ADDRESS` to the recipient's canonical `atto://` address, `ATTO_NETWORK` to the facilitator's network (default `atto:beta`), and `FACILITATOR_URL` to the advanced facilitator. Run `go run all_networks.go` to offer `GET /weather` at 0.001 ATTO. Use the [Atto beta faucet](https://atto.cash/faucet-beta) to fund the client account on beta.

@@ -41,6 +41,7 @@ func main() {
 	evmPrivateKey := os.Getenv("EVM_PRIVATE_KEY")
 	svmPrivateKey := os.Getenv("SVM_PRIVATE_KEY")
 	casperPrivateKey := os.Getenv("CASPER_PRIVATE_KEY")
+	attoNodeURL := os.Getenv("ATTO_NODE_URL")
 
 	if pattern == "gas-extensions" {
 		if evmPrivateKey == "" {
@@ -54,16 +55,16 @@ func main() {
 		return
 	}
 
-	// Validate at least one private key is provided
-	if evmPrivateKey == "" && svmPrivateKey == "" && casperPrivateKey == "" {
-		fmt.Println("❌ At least one of EVM_PRIVATE_KEY, SVM_PRIVATE_KEY, or CASPER_PRIVATE_KEY is required")
+	// Validate that at least one network is configured.
+	if evmPrivateKey == "" && svmPrivateKey == "" && casperPrivateKey == "" && (pattern != "all-networks" || attoNodeURL == "") {
+		fmt.Println("❌ At least one of EVM_PRIVATE_KEY, SVM_PRIVATE_KEY, CASPER_PRIVATE_KEY, or ATTO_NODE_URL is required")
 		os.Exit(1)
 	}
 
 	// Run the selected example
 	switch pattern {
 	case "all-networks":
-		if err := runAllNetworksExample(evmPrivateKey, svmPrivateKey, casperPrivateKey); err != nil {
+		if err := runAllNetworksExample(evmPrivateKey, svmPrivateKey, casperPrivateKey, attoNodeURL); err != nil {
 			fmt.Printf("❌ Error: %v\n", err)
 			os.Exit(1)
 		}

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum"
@@ -37,6 +38,8 @@ import (
 	"github.com/x402-foundation/x402/go/v2/extensions/eip2612gassponsor"
 	"github.com/x402-foundation/x402/go/v2/extensions/erc20approvalgassponsor"
 	exttypes "github.com/x402-foundation/x402/go/v2/extensions/types"
+	"github.com/x402-foundation/x402/go/v2/mechanisms/atto"
+	attoFacilitator "github.com/x402-foundation/x402/go/v2/mechanisms/atto/exact/facilitator"
 	exactcasper "github.com/x402-foundation/x402/go/v2/mechanisms/casper/exact/facilitator"
 	evmmech "github.com/x402-foundation/x402/go/v2/mechanisms/evm"
 	authcapturefacilitator "github.com/x402-foundation/x402/go/v2/mechanisms/evm/auth-capture/facilitator"
@@ -58,19 +61,6 @@ import (
 const (
 	DefaultPort = "4022"
 )
-
-// Request/Response types
-type VerifyRequest struct {
-	X402Version         int             `json:"x402Version"`
-	PaymentPayload      json.RawMessage `json:"paymentPayload"`
-	PaymentRequirements json.RawMessage `json:"paymentRequirements"`
-}
-
-type SettleRequest struct {
-	X402Version         int             `json:"x402Version"`
-	PaymentPayload      json.RawMessage `json:"paymentPayload"`
-	PaymentRequirements json.RawMessage `json:"paymentRequirements"`
-}
 
 // Real EVM signer for facilitator using ethclient
 type realFacilitatorEvmSigner struct {
@@ -557,11 +547,79 @@ func getBigIntFromInterface(v interface{}) *big.Int {
 	return big.NewInt(0)
 }
 
+type settleAttemptKey struct{}
+
+type settleAttempt struct {
+	paymentHash string
+	epoch       uint64
+}
+
 var (
-	bazaarCatalog     = NewBazaarCatalog()
-	verifiedPayments  = make(map[string]int64)
-	verificationMutex = &sync.RWMutex{}
+	bazaarCatalog       = NewBazaarCatalog()
+	verifiedPayments    = make(map[string]int64)
+	pendingPayments     = make(map[string]bool)
+	authEpoch           = make(map[string]uint64)
+	activeAttempts      = make(map[uint64]settleAttempt)
+	inFlightCounts      = make(map[uint64]int)
+	nextAuthEpoch       uint64
+	nextSettleAttemptID atomic.Uint64
+	verificationMutex   = &sync.RWMutex{}
 )
+
+func allocateAuthEpochLocked(paymentHash string) uint64 {
+	nextAuthEpoch++
+	authEpoch[paymentHash] = nextAuthEpoch
+	return nextAuthEpoch
+}
+
+func clearPaymentAuthLocked(paymentHash string) {
+	delete(verifiedPayments, paymentHash)
+	delete(pendingPayments, paymentHash)
+	delete(authEpoch, paymentHash)
+}
+
+func withSettleAttempt(ctx context.Context) (context.Context, uint64) {
+	id := nextSettleAttemptID.Add(1)
+	return context.WithValue(ctx, settleAttemptKey{}, id), id
+}
+
+func settleAttemptID(ctx context.Context) (uint64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	id, ok := ctx.Value(settleAttemptKey{}).(uint64)
+	return id, ok && id != 0
+}
+
+func consumeSettleAttemptLocked(id uint64) (settleAttempt, bool) {
+	attempt, ok := activeAttempts[id]
+	if !ok {
+		return settleAttempt{}, false
+	}
+	delete(activeAttempts, id)
+	if inFlightCounts[attempt.epoch] > 1 {
+		inFlightCounts[attempt.epoch]--
+	} else {
+		delete(inFlightCounts, attempt.epoch)
+	}
+	return attempt, true
+}
+
+func releaseSettleAttempt(id uint64) {
+	verificationMutex.Lock()
+	consumeSettleAttemptLocked(id)
+	verificationMutex.Unlock()
+}
+
+func recordVerifiedPayment(paymentHash string) {
+	verificationMutex.Lock()
+	_, verified := verifiedPayments[paymentHash]
+	if authEpoch[paymentHash] == 0 || (!verified && !pendingPayments[paymentHash]) {
+		allocateAuthEpochLocked(paymentHash)
+	}
+	verifiedPayments[paymentHash] = time.Now().Unix()
+	verificationMutex.Unlock()
+}
 
 func createPaymentHash(paymentPayload x402.PaymentPayload) string {
 	data, _ := json.Marshal(paymentPayload)
@@ -1026,6 +1084,254 @@ func getV1SvmNetwork(network string) string {
 	}
 }
 
+type facilitatorRunner interface {
+	Verify(ctx context.Context, payloadBytes, requirementsBytes []byte) (*x402.VerifyResponse, error)
+	Settle(ctx context.Context, payloadBytes, requirementsBytes []byte) (*x402.SettleResponse, error)
+}
+
+func handleBeforeSettle(ctx x402.FacilitatorSettleContext) (*x402.FacilitatorBeforeHookResult, error) {
+	// Hook 3: Validate payment was previously verified.
+	//
+	// Batch-settlement is exempt: the resource server's `BeforeSettleHook`
+	// rewrites refund payloads (adds claims/amount/refundNonce) and rewrites
+	// voucher commits before /settle, so the payload bytes seen at settle
+	// time differ from the verify-time bytes. Escrow and upfront flows are
+	// exempt because they settle without a prior /verify.
+	if skipsVerifyBeforeSettle(ctx.Requirements) {
+		return nil, nil
+	}
+
+	paymentHash := hashBytes(ctx.PayloadBytes)
+	verificationMutex.Lock()
+	defer verificationMutex.Unlock()
+	pending := pendingPayments[paymentHash]
+	verificationTimestamp, verified := verifiedPayments[paymentHash]
+
+	if !pending {
+		if !verified {
+			return &x402.FacilitatorBeforeHookResult{
+				Abort:  true,
+				Reason: "Payment must be verified before settlement",
+			}, nil
+		}
+
+		// Check verification isn't too old (5 minute timeout)
+		age := time.Now().Unix() - verificationTimestamp
+		if age > 5*60 {
+			if inFlightCounts[authEpoch[paymentHash]] == 0 {
+				clearPaymentAuthLocked(paymentHash)
+			}
+			return &x402.FacilitatorBeforeHookResult{
+				Abort:  true,
+				Reason: "Payment verification expired (must settle within 5 minutes)",
+			}, nil
+		}
+	}
+
+	if attemptID, ok := settleAttemptID(ctx.Ctx); ok {
+		epoch := authEpoch[paymentHash]
+		if epoch == 0 {
+			epoch = allocateAuthEpochLocked(paymentHash)
+		}
+		activeAttempts[attemptID] = settleAttempt{
+			paymentHash: paymentHash,
+			epoch:       epoch,
+		}
+		inFlightCounts[epoch]++
+	}
+
+	return nil, nil
+}
+
+func updateSettlementTracking(reqCtx context.Context, payloadBytes []byte, requirements x402.PaymentRequirementsView, reason string) {
+	if skipsVerifyBeforeSettle(requirements) {
+		return
+	}
+	paymentHash := hashBytes(payloadBytes)
+	verificationMutex.Lock()
+	defer verificationMutex.Unlock()
+	if attemptID, ok := settleAttemptID(reqCtx); ok {
+		attempt, tracked := consumeSettleAttemptLocked(attemptID)
+		if !tracked || attempt.paymentHash != paymentHash || attempt.epoch != authEpoch[paymentHash] {
+			// Ignore duplicate callbacks or callbacks from attempts started before terminal cleanup completed.
+			return
+		}
+	}
+	switch reason {
+	case x402.ErrSettlementPending:
+		// Only transition or keep pending while authorization is still active so late callbacks cannot revive a settled payment.
+		if _, verified := verifiedPayments[paymentHash]; verified || pendingPayments[paymentHash] {
+			pendingPayments[paymentHash] = true
+		}
+	case "duplicate_settlement":
+		// A competing caller does not prove the owning claim reached a terminal state;
+		// retain existing tracking until the owner reports completion or failure.
+	case "unexpected_settle_error":
+		// Preserve pending retry authorization and same-generation in-flight attempts across transient lookup errors.
+		if !pendingPayments[paymentHash] && inFlightCounts[authEpoch[paymentHash]] == 0 {
+			clearPaymentAuthLocked(paymentHash)
+		}
+	default:
+		clearPaymentAuthLocked(paymentHash)
+	}
+}
+
+func handleAfterSettle(ctx x402.FacilitatorSettleResultContext) error {
+	// Hook 4: Clean up verified payment tracking once settlement reaches a terminal outcome.
+	// Retain authorization for pending settlements and non-terminal competing duplicates.
+	var reason string
+	if ctx.Result != nil {
+		reason = ctx.Result.ErrorReason
+	}
+	updateSettlementTracking(ctx.Ctx, ctx.PayloadBytes, ctx.Requirements, reason)
+
+	if ctx.Result != nil && ctx.Result.Success {
+		log.Printf("✅ Settlement completed: %s", ctx.Result.Transaction)
+	}
+	return nil
+}
+
+func handleSettleFailure(ctx x402.FacilitatorSettleFailureContext) (*x402.FacilitatorSettleFailureHookResult, error) {
+	// Hook 5: Apply the same pending/duplicate tracking rules to error-form settle outcomes.
+	var reason string
+	var settleErr *x402.SettleError
+	if errors.As(ctx.Error, &settleErr) {
+		reason = settleErr.ErrorReason
+	}
+	updateSettlementTracking(ctx.Ctx, ctx.PayloadBytes, ctx.Requirements, reason)
+
+	log.Printf("❌ Settlement failed: %v", ctx.Error)
+	return nil, nil
+}
+
+func newFacilitatorRouter(facilitator facilitatorRunner, attoNetworks []string) *gin.Engine {
+	gin.SetMode(gin.ReleaseMode)
+	router := gin.New()
+	router.Use(gin.Recovery())
+
+	// POST /verify - Verify a payment against requirements
+	// Note: Payment tracking and bazaar discovery are handled by lifecycle hooks
+	router.POST("/verify", func(c *gin.Context) {
+		var req *attoFacilitator.Request
+		bodyBytes, err := c.GetRawData()
+		if err != nil || json.Unmarshal(bodyBytes, &req) != nil || req == nil ||
+			(req.X402Version != 1 && req.X402Version != 2) {
+			c.JSON(http.StatusOK, x402.VerifyResponse{InvalidReason: "invalid_x402_version"})
+			return
+		}
+		payloadBytes, reqBytes := []byte(req.PaymentPayload), []byte(req.PaymentRequirements)
+		if req.TargetsAtto() {
+			var reason, payer string
+			payloadBytes, reqBytes, reason, payer = attoFacilitator.ValidateRequest(req, attoNetworks...)
+			if reason != "" {
+				c.JSON(http.StatusOK, x402.VerifyResponse{InvalidReason: reason, Payer: payer})
+				return
+			}
+		}
+
+		// Hooks will automatically:
+		// - Track verified payment (OnAfterVerify)
+		// - Extract and catalog discovery info (OnAfterVerify)
+		response, err := facilitator.Verify(
+			c.Request.Context(),
+			payloadBytes,
+			reqBytes,
+		)
+		if err != nil {
+			log.Printf("Verify error: %v", err)
+			var verifyErr *x402.VerifyError
+			if errors.As(err, &verifyErr) {
+				c.JSON(http.StatusOK, x402.VerifyResponse{
+					IsValid:        false,
+					InvalidReason:  verifyErr.InvalidReason,
+					InvalidMessage: verifyErr.InvalidMessage,
+					Payer:          verifyErr.Payer,
+				})
+				return
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+
+		c.JSON(http.StatusOK, response)
+	})
+
+	// POST /settle - Settle a payment onchain
+	// Note: Verification validation and cleanup are handled by lifecycle hooks
+	router.POST("/settle", func(c *gin.Context) {
+		var req *attoFacilitator.Request
+		bodyBytes, err := c.GetRawData()
+		if err != nil || json.Unmarshal(bodyBytes, &req) != nil || req == nil ||
+			(req.X402Version != 1 && req.X402Version != 2) {
+			c.JSON(http.StatusOK, x402.SettleResponse{ErrorReason: "invalid_x402_version", Network: x402.Network(req.Network())})
+			return
+		}
+		payloadBytes, reqBytes := []byte(req.PaymentPayload), []byte(req.PaymentRequirements)
+		if req.TargetsAtto() {
+			var reason, payer string
+			payloadBytes, reqBytes, reason, payer = attoFacilitator.ValidateRequest(req, attoNetworks...)
+			if reason != "" {
+				c.JSON(http.StatusOK, x402.SettleResponse{
+					ErrorReason: reason,
+					Network:     x402.Network(req.Network()),
+					Payer:       payer,
+				})
+				return
+			}
+		}
+
+		settleCtx, attemptID := withSettleAttempt(c.Request.Context())
+		defer releaseSettleAttempt(attemptID)
+		response, err := facilitator.Settle(
+			settleCtx,
+			payloadBytes,
+			reqBytes,
+		)
+
+		if err != nil {
+			log.Printf("Settle error: %v", err)
+
+			var settleErr *x402.SettleError
+			if errors.As(err, &settleErr) {
+				network := settleErr.Network
+				if network == "" {
+					network = x402.Network(req.Network())
+				}
+				c.JSON(http.StatusOK, x402.SettleResponse{
+					Success:      false,
+					ErrorReason:  settleErr.ErrorReason,
+					ErrorMessage: settleErr.ErrorMessage,
+					Transaction:  settleErr.Transaction,
+					Network:      network,
+					Payer:        settleErr.Payer,
+					Extra:        settleErr.Extra,
+				})
+				return
+			}
+
+			// Check if this was an abort from hook
+			if strings.Contains(err.Error(), "settlement aborted:") {
+				// Return a proper SettleResponse instead of 500 error
+				c.JSON(http.StatusOK, x402.SettleResponse{
+					Success:     false,
+					ErrorReason: strings.TrimPrefix(err.Error(), "settlement aborted: "),
+					Network:     x402.Network(req.Network()),
+				})
+				return
+			}
+
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": err.Error(),
+			})
+			return
+		}
+
+		c.JSON(http.StatusOK, response)
+	})
+
+	return router
+}
+
 func main() {
 	// Get configuration from environment
 	port := os.Getenv("PORT")
@@ -1041,11 +1347,34 @@ func main() {
 	evmPrivateKey := os.Getenv("FACILITATOR_EVM_PRIVATE_KEY")
 	svmPrivateKey := os.Getenv("FACILITATOR_SVM_PRIVATE_KEY")
 	casperPrivateKey := os.Getenv("FACILITATOR_CASPER_PRIVATE_KEY")
-	if evmPrivateKey == "" && svmPrivateKey == "" && casperPrivateKey == "" {
-		log.Fatal("❌ At least one of FACILITATOR_EVM_PRIVATE_KEY, FACILITATOR_SVM_PRIVATE_KEY, or FACILITATOR_CASPER_PRIVATE_KEY is required")
+	attoNodeURL := os.Getenv("ATTO_RPC_URL")
+	if evmPrivateKey == "" && svmPrivateKey == "" && casperPrivateKey == "" && attoNodeURL == "" {
+		log.Fatal("❌ At least one of FACILITATOR_EVM_PRIVATE_KEY, FACILITATOR_SVM_PRIVATE_KEY, FACILITATOR_CASPER_PRIVATE_KEY, or ATTO_RPC_URL is required")
 	}
 
 	facilitator := x402.Newx402Facilitator()
+	var attoNetworks []string
+	if attoNodeURL != "" {
+		network := resolveNetworkCaip2("atto")
+		node, err := atto.NewNodeClient(atto.NodeOptions{URLs: map[string]string{network: attoNodeURL}})
+		if err != nil {
+			log.Fatalf("Failed to configure Atto node: %v", err)
+		}
+		store, err := atto.NewInMemoryAttoSettlementStore(4096)
+		if err != nil {
+			log.Fatal(err)
+		}
+		attoScheme, err := attoFacilitator.NewExactAttoScheme(attoFacilitator.Options{
+			Node:     node,
+			Store:    store,
+			Networks: []string{network},
+		})
+		if err != nil {
+			log.Fatal(err)
+		}
+		attoNetworks = []string{network}
+		facilitator.Register([]x402.Network{x402.Network(network)}, attoScheme)
+	}
 	var evmSigner *realFacilitatorEvmSigner
 	var batchChannelManager *batchedevm.FacilitatorChannelManager
 
@@ -1254,9 +1583,7 @@ func main() {
 			// Hook 1: Track verified payment for verify→settle flow validation
 			if ctx.Result.IsValid {
 				paymentHash := hashBytes(ctx.PayloadBytes)
-				verificationMutex.Lock()
-				verifiedPayments[paymentHash] = time.Now().Unix()
-				verificationMutex.Unlock()
+				recordVerifiedPayment(paymentHash)
 
 				log.Printf("✅ Payment verified: %s", paymentHash)
 
@@ -1334,179 +1661,12 @@ func main() {
 			}
 			return nil
 		}).
-		OnBeforeSettle(func(ctx x402.FacilitatorSettleContext) (*x402.FacilitatorBeforeHookResult, error) {
-			// Hook 3: Validate payment was previously verified.
-			//
-			// Batch-settlement is exempt: the resource server's `BeforeSettleHook`
-			// rewrites refund payloads (adds claims/amount/refundNonce) and rewrites
-			// voucher commits before /settle, so the payload bytes seen at settle
-			// time differ from the verify-time bytes. Escrow and upfront flows are
-			// exempt because they settle without a prior /verify.
-			if skipsVerifyBeforeSettle(ctx.Requirements) {
-				return nil, nil
-			}
-
-			paymentHash := hashBytes(ctx.PayloadBytes)
-			verificationMutex.RLock()
-			verificationTimestamp, verified := verifiedPayments[paymentHash]
-			verificationMutex.RUnlock()
-
-			if !verified {
-				return &x402.FacilitatorBeforeHookResult{
-					Abort:  true,
-					Reason: "Payment must be verified before settlement",
-				}, nil
-			}
-
-			// Check verification isn't too old (5 minute timeout)
-			age := time.Now().Unix() - verificationTimestamp
-			if age > 5*60 {
-				verificationMutex.Lock()
-				delete(verifiedPayments, paymentHash)
-				verificationMutex.Unlock()
-
-				return &x402.FacilitatorBeforeHookResult{
-					Abort:  true,
-					Reason: "Payment verification expired (must settle within 5 minutes)",
-				}, nil
-			}
-
-			return nil, nil
-		}).
-		OnAfterSettle(func(ctx x402.FacilitatorSettleResultContext) error {
-			// Hook 4: Clean up verified payment tracking after successful settlement.
-			// Skip cleanup for the flows exempted above: the verify-time entry was
-			// keyed by a different payload, or never written at all, so there is
-			// nothing to delete here and any stale entry ages out via the 5-min TTL.
-			if !skipsVerifyBeforeSettle(ctx.Requirements) {
-				paymentHash := hashBytes(ctx.PayloadBytes)
-				verificationMutex.Lock()
-				delete(verifiedPayments, paymentHash)
-				verificationMutex.Unlock()
-			}
-
-			if ctx.Result.Success {
-				log.Printf("✅ Settlement completed: %s", ctx.Result.Transaction)
-			}
-			return nil
-		}).
-		OnSettleFailure(func(ctx x402.FacilitatorSettleFailureContext) (*x402.FacilitatorSettleFailureHookResult, error) {
-			// Hook 5: Clean up verified payment tracking on failure too. Same
-			// exemptions as OnAfterSettle.
-			if !skipsVerifyBeforeSettle(ctx.Requirements) {
-				paymentHash := hashBytes(ctx.PayloadBytes)
-				verificationMutex.Lock()
-				delete(verifiedPayments, paymentHash)
-				verificationMutex.Unlock()
-			}
-
-			log.Printf("❌ Settlement failed: %v", ctx.Error)
-			return nil, nil
-		})
+		OnBeforeSettle(handleBeforeSettle).
+		OnAfterSettle(handleAfterSettle).
+		OnSettleFailure(handleSettleFailure)
 
 	// Set up Gin router
-	gin.SetMode(gin.ReleaseMode)
-	router := gin.New()
-	router.Use(gin.Recovery())
-
-	// POST /verify - Verify a payment against requirements
-	// Note: Payment tracking and bazaar discovery are handled by lifecycle hooks
-	router.POST("/verify", func(c *gin.Context) {
-		bodyBytes, err := c.GetRawData()
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{
-				"error": fmt.Sprintf("Failed to read request body: %v", err),
-			})
-			return
-		}
-
-		var req VerifyRequest
-		if err := json.Unmarshal(bodyBytes, &req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{
-				"error": fmt.Sprintf("Invalid request: %v", err),
-			})
-			return
-		}
-
-		// Hooks will automatically:
-		// - Track verified payment (OnAfterVerify)
-		// - Extract and catalog discovery info (OnAfterVerify)
-
-		// json.RawMessage is already []byte, so we can use it directly
-		// This preserves the exact JSON without re-marshaling (important for v1/v2 compatibility)
-		response, err := facilitator.Verify(
-			context.Background(),
-			[]byte(req.PaymentPayload),
-			[]byte(req.PaymentRequirements),
-		)
-		if err != nil {
-			log.Printf("Verify error: %v", err)
-			var verifyErr *x402.VerifyError
-			if errors.As(err, &verifyErr) {
-				c.JSON(http.StatusOK, x402.VerifyResponse{
-					IsValid:        false,
-					InvalidReason:  verifyErr.InvalidReason,
-					InvalidMessage: verifyErr.InvalidMessage,
-					Payer:          verifyErr.Payer,
-				})
-				return
-			}
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
-
-		c.JSON(http.StatusOK, response)
-	})
-
-	// POST /settle - Settle a payment on-chain
-	// Note: Verification validation and cleanup are handled by lifecycle hooks
-	router.POST("/settle", func(c *gin.Context) {
-		bodyBytes, err := c.GetRawData()
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{
-				"error": fmt.Sprintf("Failed to read request body: %v", err),
-			})
-			return
-		}
-
-		var req SettleRequest
-		if err := json.Unmarshal(bodyBytes, &req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{
-				"error": fmt.Sprintf("Invalid request: %v", err),
-			})
-			return
-		}
-
-		// json.RawMessage is already []byte, so we can use it directly
-		// This preserves the exact JSON without re-marshaling (important for v1/v2 compatibility)
-		response, err := facilitator.Settle(
-			context.Background(),
-			[]byte(req.PaymentPayload),
-			[]byte(req.PaymentRequirements),
-		)
-
-		if err != nil {
-			log.Printf("Settle error: %v", err)
-
-			// Check if this was an abort from hook
-			if strings.Contains(err.Error(), "settlement aborted:") {
-				// Return a proper SettleResponse instead of 500 error
-				c.JSON(http.StatusOK, x402.SettleResponse{
-					Success:     false,
-					ErrorReason: strings.TrimPrefix(err.Error(), "settlement aborted: "),
-					Network:     "", // Network not available in error case since we don't parse the raw JSON
-				})
-				return
-			}
-
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": err.Error(),
-			})
-			return
-		}
-
-		c.JSON(http.StatusOK, response)
-	})
+	router := newFacilitatorRouter(facilitator, attoNetworks)
 
 	// GET /supported - Get supported payment kinds and extensions
 	router.GET("/supported", func(c *gin.Context) {

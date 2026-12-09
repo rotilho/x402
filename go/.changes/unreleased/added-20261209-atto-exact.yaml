@@ -1,0 +1,3 @@
+kind: added
+body: 'Added the Atto exact v2 payment scheme for the native asset, including a local Ed25519 signer, trusted node client, and atomic settlement store interface.'
+time: 2026-12-09T08:00:00Z

@@ -11,11 +11,14 @@ import (
 
 	x402 "github.com/x402-foundation/x402/go/v2"
 	x402http "github.com/x402-foundation/x402/go/v2/http"
+	"github.com/x402-foundation/x402/go/v2/mechanisms/atto"
+	exactatto "github.com/x402-foundation/x402/go/v2/mechanisms/atto/exact/client"
 	exactcasper "github.com/x402-foundation/x402/go/v2/mechanisms/casper/exact/client"
 	exactevm "github.com/x402-foundation/x402/go/v2/mechanisms/evm/exact/client"
 	uptoevm "github.com/x402-foundation/x402/go/v2/mechanisms/evm/upto/client"
 	exactsvm "github.com/x402-foundation/x402/go/v2/mechanisms/svm/exact/client"
 	uptosvm "github.com/x402-foundation/x402/go/v2/mechanisms/svm/upto/client"
+	attoSigners "github.com/x402-foundation/x402/go/v2/signers/atto"
 	casperSigners "github.com/x402-foundation/x402/go/v2/signers/casper"
 	evmsigners "github.com/x402-foundation/x402/go/v2/signers/evm"
 	svmsigners "github.com/x402-foundation/x402/go/v2/signers/svm"
@@ -31,11 +34,36 @@ import (
  * (e.g., "eip155" before "solana").
  */
 
-func runAllNetworksExample(ctx context.Context, evmPrivateKey, svmPrivateKey, casperPrivateKey, url string) error {
+func runAllNetworksExample(ctx context.Context, evmPrivateKey, svmPrivateKey, casperPrivateKey, attoPrivateKey, url string) error {
 	fmt.Println("📦 Creating client with all available networks...\n")
 
 	// Create x402 client
 	client := x402.Newx402Client()
+
+	if attoPrivateKey != "" {
+		network := os.Getenv("ATTO_NETWORK")
+		if network == "" {
+			network = atto.NetworkBeta
+		}
+		seed, err := atto.ReadHex(attoPrivateKey, 32)
+		if err != nil {
+			return fmt.Errorf("invalid Atto seed: %w", err)
+		}
+		node, err := atto.NewNodeClient(atto.NodeOptions{URLs: map[string]string{network: os.Getenv("ATTO_NODE_URL")}})
+		if err != nil {
+			return err
+		}
+		signer, err := attoSigners.NewClientSigner(seed, attoSigners.ClientSignerOptions{
+			Node: node, WorkerURL: os.Getenv("ATTO_WORKER_URL"),
+		})
+		if err != nil {
+			return err
+		}
+		client.SetSpendControls(x402.SpendControls{AllowedAssets: []x402.SpendControlAsset{{
+			Network: x402.Network(network), Asset: atto.Asset, MaxAmountPerPayment: "1000000",
+		}}})
+		client.Register(x402.Network(atto.CAIPFamily), exactatto.NewExactAttoScheme(signer))
+	}
 
 	// Register EVM scheme if private key is provided
 	if evmPrivateKey != "" {

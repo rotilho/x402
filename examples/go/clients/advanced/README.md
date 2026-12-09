@@ -206,3 +206,9 @@ wrappedClient := x402http.WrapHTTPClientWithPayment(
 - **[Custom Client](../custom/)** — Learn the internals
 - **[Server Examples](../../servers/)** — Build complementary servers
 
+
+### Atto exact payments
+
+For `all-networks`, set `ATTO_PRIVATE_KEY` to the hex-encoded 32-byte Ed25519 seed of an opened, funded account. Set `ATTO_NODE_URL` to a trusted node and `ATTO_NETWORK` to the resource's network (default `atto:beta`). Set `ATTO_WORKER_URL` to a worker serving `POST /works` for beta. With an empty worker URL, the signer uses a bounded local CPU search. Choose a recipient distinct from the payer and fund the payer with the [Atto beta faucet](https://atto.cash/faucet-beta).
+
+Start the matching advanced facilitator and server, set `SERVER_URL` to the weather route, then run `go run . all-networks`. The client allows up to 0.001 ATTO per payment on the configured Atto network.

@@ -11,6 +11,8 @@ import (
 	x402 "github.com/x402-foundation/x402/go/v2"
 	x402http "github.com/x402-foundation/x402/go/v2/http"
 	ginmw "github.com/x402-foundation/x402/go/v2/http/gin"
+	"github.com/x402-foundation/x402/go/v2/mechanisms/atto"
+	exactatto "github.com/x402-foundation/x402/go/v2/mechanisms/atto/exact/server"
 	casper "github.com/x402-foundation/x402/go/v2/mechanisms/casper/exact/server"
 	evm "github.com/x402-foundation/x402/go/v2/mechanisms/evm/exact/server"
 	svm "github.com/x402-foundation/x402/go/v2/mechanisms/svm/exact/server"
@@ -37,10 +39,11 @@ func main() {
 	evmAddress := os.Getenv("EVM_PAYEE_ADDRESS")
 	svmAddress := os.Getenv("SVM_PAYEE_ADDRESS")
 	casperAddress := os.Getenv("CASPER_PAYEE_ADDRESS")
+	attoAddress := os.Getenv("ATTO_PAYEE_ADDRESS")
 
 	// Validate at least one address is provided
-	if evmAddress == "" && svmAddress == "" && casperAddress == "" {
-		fmt.Println("❌ At least one of EVM_PAYEE_ADDRESS, SVM_PAYEE_ADDRESS, or CASPER_PAYEE_ADDRESS is required")
+	if evmAddress == "" && svmAddress == "" && casperAddress == "" && attoAddress == "" {
+		fmt.Println("❌ At least one of EVM_PAYEE_ADDRESS, SVM_PAYEE_ADDRESS, CASPER_PAYEE_ADDRESS, or ATTO_PAYEE_ADDRESS is required")
 		os.Exit(1)
 	}
 
@@ -52,6 +55,10 @@ func main() {
 	}
 
 	// Network configuration
+	attoNetwork := x402.Network(os.Getenv("ATTO_NETWORK"))
+	if attoNetwork == "" {
+		attoNetwork = atto.NetworkBeta
+	}
 	evmNetwork := x402.Network("eip155:84532")                            // Base Sepolia
 	svmNetwork := x402.Network("solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1") // Solana Devnet
 	casperNetwork := x402.Network("casper:casper-test")                   // Casper Testnet
@@ -80,6 +87,12 @@ func main() {
 
 	// Build accepts array dynamically based on configured addresses
 	paymentOptions := x402http.PaymentOptions{}
+	if attoAddress != "" {
+		paymentOptions = append(paymentOptions, x402http.PaymentOption{
+			Scheme: atto.SchemeExact, Price: x402.AssetAmount{Asset: atto.Asset, Amount: "1000000"},
+			Network: attoNetwork, PayTo: attoAddress,
+		})
+	}
 	if evmAddress != "" {
 		paymentOptions = append(paymentOptions, x402http.PaymentOption{
 			Scheme:  "exact",
@@ -116,6 +129,9 @@ func main() {
 
 	// Build scheme config dynamically based on configured addresses
 	schemes := []ginmw.SchemeConfig{}
+	if attoAddress != "" {
+		schemes = append(schemes, ginmw.SchemeConfig{Network: x402.Network(atto.CAIPFamily), Server: exactatto.NewExactAttoScheme()})
+	}
 	if evmAddress != "" {
 		schemes = append(schemes, ginmw.SchemeConfig{
 			Network: evmNetwork,

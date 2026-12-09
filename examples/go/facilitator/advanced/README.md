@@ -380,3 +380,9 @@ Networks use [CAIP-2](https://github.com/ChainAgnostic/CAIPs/blob/main/CAIPs/cai
 - `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp` — Solana Mainnet
 - `casper:casper-test` — Casper Testnet
 - `casper:casper` — Casper Mainnet
+
+### Atto exact payments
+
+For `all-networks`, set `ATTO_NODE_URL` to a trusted node and `ATTO_NETWORK` to its network (default `atto:beta`). Run `go run . all-networks`. The facilitator uses the signed SEND from the payer and needs only the node URL for Atto.
+
+The example uses a bounded in-memory settlement store. Production facilitators need shared, durable storage across replicas. Fund the client on beta with the [Atto beta faucet](https://atto.cash/faucet-beta).
